@@ -202,14 +202,14 @@
   {
     "url": "https://raw.githubusercontent.com/robertozv80/donghua-ext/builds/TioDonghuaProvider.cs3",
     "status": 1,
-    "version": 18,
+    "version": 19,
     "name": "TioDonghuaProvider",
     "internalName": "TioDonghuaProvider",
     "authors": [
       "robertozv80"
     ],
     "description": "TioDonghua - Donghuas, pel\u00edculas y episodios sub espa\u00f1ol (tiodonghua.lat)",
-    "fileSize": 102651,
+    "fileSize": 106889,
     "repositoryUrl": "https://github.com/robertozv80/donghua-ext",
     "language": "es",
     "tvTypes": [
@@ -219,6 +219,6 @@
     ],
     "iconUrl": "https://www.google.com/s2/favicons?domain=tiodonghua.lat&sz=%size%",
     "apiVersion": 1,
-    "fileHash": "sha256-59d5d374d3baa69fcd7287924b91222bab2a5e4dedc77796d3d5e80aeee5e80e"
+    "fileHash": "sha256-8daba65c3583d8c63acab95c1d9f775c4aad86473f41bc1f4b94b11138efb6f9"
   }
 ]
