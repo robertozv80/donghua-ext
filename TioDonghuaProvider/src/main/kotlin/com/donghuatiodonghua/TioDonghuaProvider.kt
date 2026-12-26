@@ -2,6 +2,8 @@ package com.donghuatiodonghua
 
 import android.util.Log
 import com.lagradost.cloudstream3.*
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.M3u8Helper.Companion.generateM3u8
 import com.lagradost.cloudstream3.utils.loadExtractor
@@ -24,10 +26,6 @@ const val TD_USER_AGENT =
  * salían vacías. Todo lo principal se lee del HTML SSR de tiodonghua.lat.
  */
 private const val TD_API = "https://tioplayer.cloudlatino.com/api/v1"
-
-/** Catalogo cacheado (titulo normalizado -> rating) para puntuar las cards de episodio. */
-private const val TD_RATINGS_TTL_MS = 60L * 60L * 1000L
-private var tdRatingsCache: Pair<Long, Map<String, Double>> = 0L to emptyMap()
 
 /**
  * Lectores de JSON sin librería: el módulo solo depende de cloudstream3,
@@ -420,11 +418,6 @@ class TioDonghuaProvider : MainAPI() {
         .replace(Regex("^[^\\p{L}\\p{N}]+"), "")
         .trim()
 
-    /** v23.0 normaliza un título para comparar bases (minúsculas, sin acentos). */
-    private fun tdNormalize(t: String): String = java.text.Normalizer.normalize(t.lowercase(), java.text.Normalizer.Form.NFD)
-        .replace(Regex("\\p{Mn}+"), "")
-        .replace(Regex("[^a-z0-9]+"), " ").trim()
-
     /** HTML SSR de una página del sitio. Nunca lanza: devuelve null y lo registra. */
     private suspend fun tdHtml(url: String): Document? = try {
         val res = app.get(url, headers = pageHeaders, timeout = 30L)
@@ -535,44 +528,88 @@ class TioDonghuaProvider : MainAPI() {
      */
     private suspend fun lastEpisodesFromHome(): List<SearchResponse> {
         val doc = tdHtml("$mainUrl/") ?: return emptyList()
-        val ratings = tdRatingsByTitle()
-        return doc.select("a[href^=/ver/]").mapNotNull { a ->
+        // Ruta 1: la portada clasica trae cards <a href="/ver/ID"> con "Capitulo N".
+        val domCards = doc.select("a[href^=/ver/]").mapNotNull { a ->
             val epId = Regex("/ver/(\\d+)").find(a.attr("href"))?.groupValues?.get(1) ?: return@mapNotNull null
             val img = a.selectFirst("img")
             val alt = img?.attr("alt")?.trim() ?: ""
             val serie = a.selectFirst("h4")?.text()?.trim().orEmpty()
             val title = tdCleanTitle(serie.ifBlank { alt.substringBeforeLast(" - Ep") })
             if (title.isBlank()) return@mapNotNull null
+            val text = a.text()
+            val epNum = Regex("""(?i)Cap[íi]tulo\s*(\d+)""").find(text)?.groupValues?.get(1)?.toIntOrNull()
+                ?: Regex("""(?i)Episodio\s*(\d+)""").find(text)?.groupValues?.get(1)?.toIntOrNull()
             newAnimeSearchResponse(title, "$mainUrl/ver/$epId") {
                 this.posterUrl = img?.attr("src") ?: ""
-                // La card del home es un EPISODIO y su HTML no trae nota; se toma
-                // del catálogo SSR, que llega completo en una sola petición.
-                val r = ratings[tdNormalize(title)]
-                if (r != null) {
-                    try { Score.from10(r.toString())?.let { this.score = it } } catch (_: Exception) {}
-                }
-                // FIX badge (2026-11): NO marcar la card como episodio
-                // (addDubStatus). Con dubStatus, CS3 usa el layout de episodio y
-                // la etiqueta de rating se estira a una barra de ancho completo
-                // (y encima la barra "Subtitulado Ep. N"); en el resto de
-                // secciones (sin dubStatus) el rating es una pastilla compacta
-                // que se ajusta al texto. Sin dubStatus queda igual que ellas.
+                addDubStatus(DubStatus.Subbed, epNum)
             }
         }.distinctBy { it.url }
-    }
+        if (domCards.isNotEmpty()) return domCards
 
-    /** título normalizado -> nota, leído del catálogo SSR (cacheado 1 h). */
-    private suspend fun tdRatingsByTitle(): Map<String, Double> {
-        val now = System.currentTimeMillis()
-        tdRatingsCache.second.takeIf { now - tdRatingsCache.first < TD_RATINGS_TTL_MS }?.let { return it }
-        val anchors = tdHtml("$mainUrl/explorar?sort=rating")?.select("a[href^=/donghua/]") ?: emptyList()
-        val map = anchors.mapNotNull { a ->
-            val t = tdCleanTitle(a.selectFirst("h3")?.text()?.trim().orEmpty())
-            val r = tdCardRating(a)
-            if (t.isBlank() || r == null) null else tdNormalize(t) to r
-        }.toMap()
-        if (map.isNotEmpty()) tdRatingsCache = now to map
-        return map
+        // Ruta 2 (v19.1): desde 2026-12-25 la portada ya no lista /ver/ y muestra
+        // solo series VIP. Reconstruimos los capitulos mas recientes desde el
+        // sitemap (ordenado por lastmod) + seasons[].episodes del flight de cada
+        // ficha, que conservan id (/ver/<id> sigue vivo) y published_at.
+        data class EpHit(val pub: String, val card: SearchResponse)
+
+        val xml = try {
+            app.get("$mainUrl/sitemap.xml", headers = pageHeaders, timeout = 20L).text
+        } catch (_: Exception) { "" }
+        val sitemapSlugs = Regex("""<loc>https://tiodonghua\.lat/donghua/([^<]+)</loc>\s*<lastmod>([^<]+)</lastmod>""")
+            .findAll(xml)
+            .map { Pair(it.groupValues[1].trim(), it.groupValues[2].trim()) }
+            .sortedByDescending { it.second }
+            .map { it.first }
+            .distinct()
+            .take(14)
+            .toList()
+        val slugs = if (sitemapSlugs.isNotEmpty()) sitemapSlugs else doc.select("a[href^=/donghua/]")
+            .mapNotNull { it.attr("href").substringAfter("/donghua/").substringBefore('?').trim('/').ifBlank { null } }
+            .distinct().take(14)
+
+        val hits = kotlinx.coroutines.coroutineScope {
+            slugs.map { slug ->
+                async {
+                    try {
+                        val sdoc = tdHtml("$mainUrl/donghua/$slug") ?: return@async null
+                        val fl = tdFlight(sdoc.html())
+                        var bestPub = ""
+                        var bestId: Int? = null
+                        var bestEp: Int? = null
+                        for (season in tdJsonObjs(fl, "seasons")) {
+                            for (ep in tdJsonObjs(season, "episodes")) {
+                                val id = tdJsonInt(ep, "id") ?: continue
+                                val num = tdJsonInt(ep, "episode_number")
+                                val pub = tdJsonStr(ep, "published_at").orEmpty()
+                                if (bestId == null || pub > bestPub) {
+                                    bestPub = pub
+                                    bestId = id
+                                    bestEp = num
+                                }
+                            }
+                        }
+                        val epId = bestId ?: return@async null
+                        val ld = tdLdJson(sdoc)
+                        val title = tdCleanTitle(
+                            tdJsonStr(ld, "name") ?: sdoc.selectFirst("h1")?.text()?.trim().orEmpty()
+                        ).ifBlank { slug.replace("-", " ").trim() }
+                        val poster = tdJsonStr(ld, "image")
+                            ?: sdoc.select("meta[property=og:image]").map { it.attr("content") }
+                                .lastOrNull { it.isNotBlank() }.orEmpty()
+                        EpHit(bestPub, newAnimeSearchResponse(title, "$mainUrl/ver/$epId") {
+                            this.posterUrl = poster
+                            // Sin `score`: solo la pastilla "Subtitulado Ep. N",
+                            // sin la barra gigante de rating a lo ancho.
+                            addDubStatus(DubStatus.Subbed, bestEp)
+                        })
+                    } catch (_: Exception) { null }
+                }
+            }.awaitAll()
+        }
+        val out = hits.filterNotNull().sortedByDescending { it.pub }.map { it.card }
+            .distinctBy { it.url }
+        Log.i(TAG, "Últimos Episodios (respaldo sitemap+flight) -> ${out.size} items")
+        return out
     }
 
     // ========== search ==========
@@ -712,6 +749,22 @@ class TioDonghuaProvider : MainAPI() {
             val sn = tdJsonInt(season, "season_number")
             for (ep in tdJsonObjs(season, "episodes")) {
                 val epId = tdJsonStr(ep, "id") ?: continue
+                if (!seen.add(epId)) continue
+                episodes.add(newEpisode("$mainUrl/ver/$epId") {
+                    this.episode = tdJsonInt(ep, "episode_number")
+                    this.season = sn
+                })
+            }
+        }
+        // v19.1: desde que la ficha pinta #temporadas-drive, seasons/episodes
+        // tambien viajan completos en el flight de Next; sirven de respaldo
+        // directo si el API esta bloqueado.
+        val fl = tdFlight(doc.html())
+        for (season in tdJsonObjs(fl, "seasons")) {
+            val sn = tdJsonInt(season, "season_number")
+            for (ep in tdJsonObjs(season, "episodes")) {
+                val id = tdJsonInt(ep, "id") ?: continue
+                val epId = id.toString()
                 if (!seen.add(epId)) continue
                 episodes.add(newEpisode("$mainUrl/ver/$epId") {
                     this.episode = tdJsonInt(ep, "episode_number")
