@@ -1,7 +1,6 @@
 package com.donghuaworld
 
 import android.content.Context
-import android.util.Base64
 import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -21,6 +20,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import org.json.JSONArray
 import org.json.JSONObject
 
 class DonghuaWorldProvider : MainAPI() {
@@ -154,34 +154,10 @@ class DonghuaWorldProvider : MainAPI() {
         kotlinx.coroutines.SupervisorJob() + Dispatchers.IO
     )
 
-    /** v25: al cargar el plugin resolvemos el reto y refrescamos la cache en
-     *  segundo plano, para que getMainPage (tope 120s de CS3) nunca espere el
-     *  reto si la cache de disco sigue valida. */
+    /** v16: la home y los posters vienen de la API JSON publica sin reto de
+     *  Cloudflare; ya no hace falta prewarm ni puente de imagenes por WebView. */
     init {
-        // Los posters del disco cargan SIN delay: el home puede renderizar
-        // antes de que termine el prewarm y los necesita ya puenteados.
-        dwwScope.launch { dwwDiskLoadImages() }
-        dwwScope.launch {
-            kotlinx.coroutines.delay(3_000L)
-            try {
-                dwwFetch("$mainUrl/", collectImages = true)
-            } catch (_: Throwable) {}
-            try {
-                dwwFetch("$mainUrl/anime/?status=completed&sub=&order=latest", collectImages = true)
-            } catch (_: Throwable) {}
-            // v26: si las paginas salieron de disco, nunca hubo WebView y el
-            // puente no refresco -> forzar un pase por WebView sobre el home
-            // para puentear posters y thumbs de episodios (los data URI no se
-            // pueden descargar por OkHttp: Cloudflare rechaza el fingerprint).
-            val bridge = synchronized(dwwImageCache) { dwwImageCache.size }
-            val stale = System.currentTimeMillis() - dwwLastImgCollectAt > 30 * 60_000L
-            if (bridge < 10 || stale) {
-                try {
-                    dwwFetch("$mainUrl/", collectImages = true, bypassCache = true)
-                } catch (_: Throwable) {}
-            }
-            Log.i(TAG, "dwwPrewarm: listo bridge=$bridge stale=$stale")
-        }
+        // Sin trabajo de arranque: getMainPage consulta /api/... directamente.
     }
 
     // FIX v24 (home lento): el home pide la MISMA url para 2 secciones (Latest
@@ -663,66 +639,154 @@ class DonghuaWorldProvider : MainAPI() {
     // v22: se ELIMINA la seccion "Hot Series Update" (solicitado por el usuario);
     // permanecen Latest Release, Recommendation y Completed.
 
+    // ==================== MAIN PAGE (v16: API JSON de la SPA) ====================
+    //
+    // v16 (2026-12): donghuaworld.com dejo de servir HTML SSR de WordPress; ahora
+    // es una SPA (Vite) que consume una API JSON publica en el mismo origen
+    // (/api/...), SIN reto de Cloudflare (verificado con curl con UA navegador y
+    // UA okhttp). Las portadas /uploads/... tambien responden 200 a Coil/Dalvik.
+    //
+    // Rutas de la API usadas:
+    //  - /api/series/latest-updates?page=N&type=3D|AI&limit=24 -> {data:[...], pagination}
+    //  - /api/series/recommendations?count=6&per_genre=6        -> {genres:[{series:[...]}]}
+    //  - /api/series?page=N&sort=latest&status=completed        -> {data:[...], pagination}
+    //  - /api/search?q=...                                     -> [serie, ...]
+    //  - /api/series/{slug}                                    -> ficha
+    //  - /api/series/{slug}/episodes?sort=asc                   -> TODOS los episodios
+    //  - /api/series/{slug}/episode/{num|slug}                  -> {series, episode, servers}
+
     override val mainPage = mainPageOf(
-        "$mainUrl/##latest" to "Latest Release",
-        "$mainUrl/##recommendation" to "Recommendation",
-        "$mainUrl/anime/?status=completed&sub=&order=latest" to "Completed"
+        "$mainUrl/##latest3d" to "Latest Updates 3DSeries",
+        "$mainUrl/##latestai" to "Latest Updates AI Series",
+        "$mainUrl/##recommendations" to "Recommendations",
+        "$mainUrl/##completed" to "Completed"
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val sectionName = request.name
-        val sectionUrl = request.data
-
-        // === Completed section: separate page with its own pagination ===
-        if (sectionName == "Completed") {
-            // URL: /anime/?status=completed&sub=&order=latest
-            // Page N: ?page=N&status=completed&sub=&order=latest
-            val url = if (page > 1) {
-                "$mainUrl/anime/?page=$page&status=completed&sub=&order=latest"
-            } else {
-                sectionUrl
+        return try {
+            when (request.data.substringAfter("##")) {
+                "latest3d", "latestai" -> {
+                    val type = if (request.data.endsWith("##latestai")) "AI" else "3D"
+                    val root = dwwObj(dwwApi("/api/series/latest-updates?page=$page&type=$type&limit=24"))
+                    val arr = root?.optJSONArray("data")
+                    val items = mutableListOf<SearchResponse>()
+                    val seen = HashSet<String>()
+                    for (i in 0 until (arr?.length() ?: 0)) {
+                        val o = arr?.optJSONObject(i) ?: continue
+                        val card = dwwLatestCard(o) ?: continue
+                        if (seen.add(card.url)) items.add(card)
+                    }
+                    val pag = root?.optJSONObject("pagination")
+                    val hasNext = pag?.optBoolean("hasNext", false)
+                        ?: (items.isNotEmpty() && items.size >= 24)
+                    Log.i(TAG, "getMainPage ${request.name} p=$page -> ${items.size} cards hasNext=$hasNext")
+                    newHomePageResponse(listOf(HomePageList(request.name, items)), hasNext = hasNext)
+                }
+                "recommendations" -> {
+                    val items = if (page > 1) emptyList() else {
+                        val root = dwwObj(dwwApi("/api/series/recommendations?count=6&per_genre=6"))
+                        val genres = root?.optJSONArray("genres")
+                        val out = mutableListOf<SearchResponse>()
+                        val seen = HashSet<String>()
+                        for (g in 0 until (genres?.length() ?: 0)) {
+                            val series = genres?.optJSONObject(g)?.optJSONArray("series") ?: continue
+                            for (i in 0 until series.length()) {
+                                val card = dwwSeriesCard(series.optJSONObject(i) ?: continue) ?: continue
+                                if (seen.add(card.url)) out.add(card)
+                            }
+                        }
+                        out
+                    }
+                    Log.i(TAG, "getMainPage ${request.name} p=$page -> ${items.size} cards hasNext=false")
+                    newHomePageResponse(listOf(HomePageList(request.name, items)), hasNext = false)
+                }
+                else -> {
+                    // Completed (con paginacion del endpoint /api/series)
+                    val root = dwwObj(dwwApi("/api/series?page=$page&sort=latest&status=completed"))
+                    val arr = root?.optJSONArray("data")
+                    val items = mutableListOf<SearchResponse>()
+                    for (i in 0 until (arr?.length() ?: 0)) {
+                        dwwSeriesCard(arr?.optJSONObject(i) ?: continue)?.let { items.add(it) }
+                    }
+                    val hasNext = root?.optJSONObject("pagination")?.optBoolean("hasNext", false)
+                        ?: false
+                    Log.i(TAG, "getMainPage Completed p=$page -> ${items.size} cards hasNext=$hasNext")
+                    newHomePageResponse(listOf(HomePageList(request.name, items)), hasNext = hasNext)
+                }
             }
-            // v24: collectImages puentea las imagenes de las cards por el WebView.
-            val document = dwwGet(url, collectImages = true, allowStale = true)
-            // v11: la nota sale del widget "Popular Series" del propio documento.
-            rememberPopRatings(url, document)
-            val items = withWidgetScores(document.select(".listupd article").mapNotNull { art ->
-                parseArticleCard(art)
-            })
-            // Paginacion: si la pagina actual tiene 20 articulos, hay mas paginas
-            val hasNext = items.size >= 20
-            return newHomePageResponse(
-                listOf(HomePageList(sectionName, items)),
-                hasNext = hasNext
+        } catch (t: Throwable) {
+            Log.w(TAG, "getMainPage ${request.name} p=$page error: ${t.message}")
+            newHomePageResponse(emptyList(), hasNext = false)
+        }
+    }
+
+    private fun dwwEnc(s: String): String = java.net.URLEncoder.encode(s, "UTF-8")
+    private fun dwwDec(s: String): String = try { java.net.URLDecoder.decode(s, "UTF-8") } catch (_: Exception) { s }
+
+    private fun dwwAbsUrl(path: String?): String {
+        val p = path?.trim().orEmpty()
+        if (p.isEmpty()) return ""
+        if (p.startsWith("http")) return p
+        return "https://donghuaworld.com" + (if (p.startsWith("/")) p else "/$p")
+    }
+
+    /** GET JSON de la API publica. Devuelve null si no hay red o el status no es 2xx. */
+    private suspend fun dwwApi(path: String): String? {
+        return try {
+            val url = if (path.startsWith("http")) path else "https://donghuaworld.com$path"
+            val res = app.get(
+                url,
+                headers = mapOf("User-Agent" to DWW_UA, "Accept" to "application/json"),
+                referer = "https://donghuaworld.com/",
+                timeout = 30L
             )
+            if (res.code in 200..299) res.text else {
+                Log.w(TAG, "dwwApi $path -> HTTP ${res.code}")
+                null
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "dwwApi $path fallo: ${t.message}")
+            null
         }
+    }
 
-        // === Homepage sections (Latest/Recommendation; "Hot Series Update" eliminada en v22) ===
-        // Solo la primera pagina trae el HTML del homepage; a partir de pagina 2
-        // cargamos /page/N/ para la seccion Latest Release.
-        // v24: ambas secciones piden la MISMA url -> el cache TTL de dwwFetch
-        // resuelve el reto una sola vez. collectImages puentea los posters.
-        val homeUrl = when {
-            page == 1 -> sectionUrl.substringBefore("##")
-            sectionUrl.contains("latest") -> "$mainUrl/page/$page/"
-            else -> return newHomePageResponse(emptyList(), hasNext = false)
+    private fun dwwObj(text: String?): JSONObject? =
+        text?.takeIf { it.trimStart().startsWith("{") }?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+    private fun dwwArr(text: String?): JSONArray? =
+        text?.takeIf { it.trimStart().startsWith("[") }?.let { runCatching { JSONArray(it) }.getOrNull() }
+
+    /** Card de SERIE (Completed, Recommendations, busqueda, relacionadas): puntaje compacto. */
+    private fun dwwSeriesCard(o: JSONObject): SearchResponse? {
+        val slug = o.optString("slug").trim()
+        val title = o.optString("title").trim()
+        if (slug.isEmpty() || title.isEmpty()) return null
+        val poster = dwwAbsUrl(o.optString("poster_url").ifBlank { o.optString("cover_url") })
+        val rating = if (o.has("rating") && !o.isNull("rating")) o.optDouble("rating", 0.0) else 0.0
+        val year = o.optInt("release_year", 0).takeIf { it > 0 }
+        return newAnimeSearchResponse(title, "https://donghuaworld.com/series/${dwwEnc(slug)}") {
+            this.posterUrl = poster
+            year?.let { this.year = it }
+            if (rating > 0.0) Score.from10(rating)?.let { this.score = it }
         }
-        val document = dwwGet(homeUrl, collectImages = true, allowStale = true)
-        // v11 (issue #29): widget "Popular Series" de este mismo documento -> nota
-        // gratis para Latest Release y Recommendation (sus cards son URLs de
-        // episodio; dwwSeriesSlugOf las normaliza a slug de serie).
-        rememberPopRatings(homeUrl, document)
+    }
 
-        val items = withWidgetScores(when {
-            sectionName == "Latest Release" -> document.select(".listupd.normal article").mapNotNull { parseArticleCard(it) }
-            sectionName == "Recommendation" -> document.select(".series-gen article").mapNotNull { parseArticleCard(it) }
-            else -> emptyList()
-        })
-
-        return newHomePageResponse(
-            listOf(HomePageList(sectionName, items)),
-            hasNext = sectionName == "Latest Release" && items.isNotEmpty()
-        )
+    /**
+     * Card de LATEST UPDATES: etiqueta de episodio ("Subtitulado Ep. N") y URL de
+     * SERIE (/series/<slug>) -> al tocarla abre la ficha/home de la serie, no un
+     * reproductor suelto. Sin score para que el layout de episodio no pinte la
+     * barra gigante de rating.
+     */
+    private fun dwwLatestCard(o: JSONObject): SearchResponse? {
+        val slug = o.optString("series_slug").trim()
+        val title = o.optString("series_title").trim()
+        if (slug.isEmpty() || title.isEmpty()) return null
+        val poster = dwwAbsUrl(o.optString("series_poster").ifBlank { o.optString("episode_thumbnail") })
+        val epNum = o.optInt("episode_number", 0).takeIf { it > 0 }
+        return newAnimeSearchResponse(title, "https://donghuaworld.com/series/${dwwEnc(slug)}") {
+            this.posterUrl = poster
+            addDubStatus(DubStatus.Subbed, epNum)
+        }
     }
 
     /**
@@ -802,231 +866,121 @@ class DonghuaWorldProvider : MainAPI() {
     // ==================== SEARCH ====================
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val document = dwwGet("$mainUrl/?s=${java.net.URLEncoder.encode(query, "UTF-8")}", collectImages = true)
+        val q = query.trim()
+        if (q.isEmpty()) return emptyList()
+        val arr = dwwArr(dwwApi("/api/search?q=${dwwEnc(q)}"))
         val items = mutableListOf<SearchResponse>()
-        val seenUrls = mutableSetOf<String>()
-
-        document.select("article").forEach { article ->
-            val linkEl = article.selectFirst("a[href]") ?: return@forEach
-            val url = linkEl.attr("abs:href")
-
-            if (!url.contains("/anime/")) return@forEach
-            if (!seenUrls.add(url)) return@forEach
-
-            val title = linkEl.attr("title").takeIf { it.isNotEmpty() }
-                ?: article.selectFirst("h2")?.text()?.trim()
-                ?: return@forEach
-
-            val img = article.selectFirst("img")?.let { imgEl ->
-                imgEl.attr("data-src").takeIf { it.isNotEmpty() && !it.startsWith("data:") } ?: imgEl.attr("src")
-            } ?: ""
-
-            // Extraer número de episodio si está en el título
-            val epNum = EPISODE_NUM_REGEX.find(title)?.groupValues?.get(1)?.let { numStr ->
-                numStr.substringBefore("-").toIntOrNull()
-            }
-
-            val cleanTitle = title.replace(Regex("""\s*Episode\s+\d+(?:-\d+)?[^|]*$""", RegexOption.IGNORE_CASE), "").trim()
-
-            items.add(newAnimeSearchResponse(cleanTitle, url) {
-                this.posterUrl = dwwBridgeImg(img)
-                addDubStatus(DubStatus.Subbed, epNum)
-            })
+        val seen = HashSet<String>()
+        for (i in 0 until (arr?.length() ?: 0)) {
+            val card = dwwSeriesCard(arr?.optJSONObject(i) ?: continue) ?: continue
+            if (seen.add(card.url)) items.add(card)
         }
+        Log.i(TAG, "search '$q' -> ${items.size} resultados")
         return items
     }
 
     // ==================== DETAIL ====================
 
     override suspend fun load(url: String): LoadResponse {
-        // If URL is an episode page (not /anime/), extract the series URL from breadcrumb
-        val seriesUrl = if (url.contains("/anime/")) {
-            url
-        } else {
-            resolveSeriesUrlFromEpisode(url)
-        }
-
-        // v24: collectImages puentea el poster de la ficha por el WebView.
-        val document = dwwGet(seriesUrl, collectImages = true)
-
-        // Extract title
-        val title = document.selectFirst("h1")?.text()?.trim() ?: "Unknown"
-
-        // Extract poster image
-        val poster = dwwBridgeImg(
-            document.selectFirst(".thumb img")?.let { getImgSrc(it) }
-                ?: document.selectFirst(".bigcontent .ts-post-image")?.let { getImgSrc(it) }
-                ?: document.selectFirst(".ts-post-image")?.let { getImgSrc(it) }
-        )
-
-        // FIX 2026-07-29: Extraer la SINOPSIS real desde .bixbox.synp .entry-content.
-        // Antes se usaba ".mindes, .alldes, .entry-content, .desc" pero:
-        //  - ".mindes" NO existe (la clase real es ".mindesc" con 'c' al final)
-        //  - ".desc" contiene el boilerplate SEO ("Watch streaming <title> English Subbed...")
-        //  - ".entry-content" dentro de .bixbox.synp contiene la SINOPSIS narrativa
-        // Ademas, el usuario pidio ELIMINAR el primer parrafo (boilerplate) y AGREGAR la sinopsis.
-        // Solucion: tomar todos los <p> del .bixbox.synp .entry-content y unirlos con \n.
-        // Si no hay synopsis, caer a los selectores legacy (que devuelven el boilerplate).
-        val description = run {
-            val synopsisBox = document.selectFirst(".bixbox.synp .entry-content")
-                ?: document.selectFirst(".synp .entry-content")
-                ?: document.selectFirst("h2:contains(Synopsis)")?.parent()?.selectFirst(".entry-content")
-            if (synopsisBox != null) {
-                val paragraphs = synopsisBox.select("p")
-                if (paragraphs.isNotEmpty()) {
-                    paragraphs.joinToString("\n\n") { p ->
-                        // Salto de <br> tambien como salto de linea
-                        p.html().replace(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE), "\n")
-                            .replace(Regex("""<[^>]+>"""), "")
-                            .replace("&amp;", "&").replace("&#8217;", "'")
-                            .replace("&#8230;", "...").replace("&quot;", "\"")
-                            .replace("&nbsp;", " ").trim()
-                    }.trim()
-                } else {
-                    synopsisBox.text().trim()
-                }
-            } else {
-                // Fallback: selectores legacy (incluye el boilerplate .desc)
-                document.selectFirst(".mindesc, .alldes, .entry-content, .desc")?.text()?.trim() ?: ""
+        // URLs nuestras: https://donghuaworld.com/series/<slugEnc> (ficha)
+        // y https://donghuaworld.com/series/<slugEnc>/<epSlugEnc> (episodio).
+        // Tambien toleramos las rutas publicas /series/<slug>/episode-<N> o /watch/<slug>.
+        val segs = try {
+            java.net.URI(url).path.split("/").filter { it.isNotBlank() }
+        } catch (_: Exception) { emptyList() }
+        val sIdx = segs.indexOf("series")
+        val wIdx = segs.indexOf("watch")
+        val slugRaw: String
+        var epKey: String? = null
+        when {
+            sIdx >= 0 && segs.size > sIdx + 1 -> {
+                slugRaw = segs[sIdx + 1]
+                if (segs.size > sIdx + 2) epKey = segs[sIdx + 2].removePrefix("episode-")
             }
-        }
-
-        // Extract genres
-        val genres = document.select(".genxed a, .series-gen a").mapNotNull { it.text().trim() }
-
-        // Extract status
-        val showStatus = document.selectFirst(".spe span:contains(Status)")?.nextElementSibling()?.text()?.trim()
-            ?.let { stat ->
-                when {
-                    stat.contains("Ongoing", ignoreCase = true) -> ShowStatus.Ongoing
-                    stat.contains("Completed", ignoreCase = true) -> ShowStatus.Completed
-                    else -> null
-                }
+            wIdx >= 0 && segs.size > wIdx + 1 -> {
+                // /watch/<seriesSlug>-episode-<num o slug>
+                val ws = segs[wIdx + 1]
+                val idx = ws.indexOf("-episode-")
+                slugRaw = if (idx > 0) ws.substring(0, idx) else ws
+                if (idx > 0) epKey = ws.substring(idx + "-episode-".length)
             }
+            segs.size == 2 -> slugRaw = segs[1]
+            else -> throw ErrorLoadingException("URL de serie no reconocida: $url")
+        }
+        val slug = dwwDec(slugRaw)
+        if (epKey != null) epKey = dwwDec(epKey!!)
 
-        // Extract year from "Released:" field
-        val year = document.selectFirst(".spe span:contains(Released)")?.nextElementSibling()?.text()?.trim()
-            ?.take(4)?.toIntOrNull()
+        var detail = dwwObj(dwwApi("/api/series/${dwwEnc(slug)}"))
+        if (detail == null && epKey != null) {
+            detail = dwwObj(dwwApi("/api/series/${dwwEnc(slug)}/episode/${dwwEnc(epKey)}"))
+                ?.optJSONObject("series")
+        }
+        val info = detail ?: throw ErrorLoadingException("Serie no encontrada: $slug")
+        val realSlug = info.optString("slug").ifBlank { slug }
+        val title = info.optString("title").ifBlank { realSlug }
 
-        // ===== v22 Metadatos adicionales: puntuación, duración, tipo y títulos alternativos =====
-        // Rating: <div class="rating"><strong>Rating 9.2</strong>...<meta itemprop="ratingValue" content="9.2">
-        val scoreText = document.selectFirst(".rating strong")?.text()?.trim()
-            ?.substringAfter("Rating")?.trim()
-            ?: document.selectFirst("meta[itemprop=ratingValue]")?.attr("content")?.trim()
-        val score = scoreText?.toDoubleOrNull()
+        val rawSyn = info.optString("synopsis").trim()
+        val plot = if (rawSyn.lines().size > 1 && rawSyn.substringBefore('\n').trim() == title) {
+            rawSyn.substringAfter('\n').trim()
+        } else rawSyn
 
-        // Duration: <b>Duration:</b> 7 min. per. ep
-        val durationRaw = document.selectFirst(".spe span:contains(Duration)")?.text()?.trim()
-        val durationMinutes = durationRaw?.let { parseDwwDuration(it) }
+        val genresArr = info.optJSONArray("genres")
+        val genres = (0 until (genresArr?.length() ?: 0)).mapNotNull {
+            genresArr?.optJSONObject(it)?.optString("name")?.trim()?.ifBlank { null }
+        }
+        val showStatus = when (info.optString("release_status")) {
+            "Ongoing" -> ShowStatus.Ongoing
+            "Completed" -> ShowStatus.Completed
+            else -> null
+        }
+        val year = info.optInt("release_year", 0).takeIf { it > 0 }
+        val rating = if (info.has("rating") && !info.isNull("rating")) info.optDouble("rating", 0.0) else 0.0
+        val durationMin = parseDwwDuration(info.optString("duration"))
 
-        // Type: <b>Type:</b> Donghua
-        val typeText = document.selectFirst(".spe span:contains(Type)")?.text()?.trim()
-            ?.substringAfter(":")?.trim() ?: ""
-
-        // Títulos alternativos: <span class="alter">斗破苍穹 第二季, 斗破苍穹 第一季</span>
-        val altTitle = document.selectFirst("span.alter")?.text()?.trim() ?: ""
-        val plotPrefix = if (altTitle.isNotBlank()) {
-            "Títulos alternativos: $altTitle\n\n"
-        } else ""
-
-        // Extract episodes from the episode list
-        val episodes = mutableListOf<Episode>()
-        val seenUrls = mutableSetOf<String>()
-
-        // FIX 2026-07-28: Usar el contenedor .eplister (selector correcto del tema actual).
-        // Antes se buscaba en .bxcl/.epl/.episodelist pero la clase real es .eplister.
-        // Además, hay que evitar la zona .lastend (que contiene "First Episode"/"New Episode"
-        // con texto confuso) y leer número/título desde .epl-num y .epl-title en lugar de
-        // linkEl.text() que concatenaba todo y daba "New Episode Episode 678 (4K)".
-        // FIX 2026-08-11: Admitir URLs que contengan "-movie-" ademas de "episode".
-        // Series como "Perfect World Movie - Ninefold The Burning Sky" tienen episodios
-        // cuyas URLs son /perfect-world-movie-ninefold-the-burning-sky-part-2-movie-4k-multi-subtitles/
-        // (no contienen "episode"). Con el selector anterior, estos episodios no se
-        // encontraban y la app mostraba "se ve la descripcion pero no hay video para reproducir".
-        document.select(".eplister li a[href*=episode], .eplister li a[href*=-movie-]").forEach { linkEl ->
-            val epUrl = linkEl.attr("abs:href")
-            // Validar que la URL sea de episodio o de movie (no filtros)
-            val isEpisodeUrl = epUrl.contains("episode", ignoreCase = true) || epUrl.contains("-movie-", ignoreCase = true)
-            if (epUrl.isEmpty() || !isEpisodeUrl) return@forEach
-            if (!seenUrls.add(epUrl)) return@forEach
-
-            // Priorizar .epl-num y .epl-title (estructura actual del tema)
-            val numText = linkEl.selectFirst(".epl-num")?.text()?.trim()
-            val titleText = linkEl.selectFirst(".epl-title")?.text()?.trim()
-            // FIX 2026-07-29: Si .epl-num no tiene numero (ej: "Series Haitus"),
-            // caer a titleText que normalmente contiene "Episode X".
-            // FIX 2026-08-11: extractEpisodeNumber ahora tambien soporta "Part X"
-            // para movies (ej: "Perfect World Movie Part 2" → epNum=2).
-            val epNum = numText?.let { extractEpisodeNumber(it) }
-                ?: titleText?.let { extractEpisodeNumber(it) }
-            val name = titleText ?: numText
-
+        // Episodios: ?sort=asc sin rango devuelve la lista COMPLETA (con rango
+        // rangeStart/rangeEnd el API filtra por numero de episodio y series que
+        // empiezan en 113 devolvian 0).
+        val epRoot = dwwObj(dwwApi("/api/series/${dwwEnc(realSlug)}/episodes?sort=asc"))
+        val epArr = epRoot?.optJSONArray("episodes")
+        val episodes = ArrayList<Episode>()
+        val seenUrls = HashSet<String>()
+        for (i in 0 until (epArr?.length() ?: 0)) {
+            val e = epArr?.optJSONObject(i) ?: continue
+            val epNum = e.optInt("episode_number", 0)
+            val epSlug = e.optString("slug").trim()
+            if (epSlug.isEmpty()) continue
+            val epUrl = "https://donghuaworld.com/series/${dwwEnc(realSlug)}/${dwwEnc(epSlug)}"
+            if (!seenUrls.add(epUrl)) continue
+            val rawTitle = e.optString("title").trim()
+            val range = Regex("""(?i)\bEpisode\s*(\d+)\s*-\s*(\d+)""").find(rawTitle)
             episodes.add(newEpisode(epUrl) {
-                this.name = name?.takeIf { it.isNotEmpty() }
-                this.episode = epNum
+                this.episode = epNum.takeIf { it > 0 }
+                // Compilados ("Episode 1-50 Multi-Subtitles"): mostramos el rango
+                // "Episodio 1-50" en vez de solo "Episodio 1", como en la web.
+                if (range != null) {
+                    this.name = "Episodio ${range.groupValues[1]}-${range.groupValues[2]}"
+                }
             })
         }
+        episodes.sortBy { it.episode ?: 0 }
 
-        // Method 2: Selectores legacy (.bxcl, .epl) por si el tema cambia de vuelta
-        if (episodes.isEmpty()) {
-            document.select(".bxcl a[href*=episode], .epl a[href*=episode], .episodelist a[href*=episode], .bxcl a[href*=-movie-], .epl a[href*=-movie-], .episodelist a[href*=-movie-]").forEach { linkEl ->
-                val epUrl = linkEl.attr("abs:href")
-                val isEpisodeUrl = epUrl.contains("episode", ignoreCase = true) || epUrl.contains("-movie-", ignoreCase = true)
-                if (epUrl.isEmpty() || !isEpisodeUrl) return@forEach
-                if (!seenUrls.add(epUrl)) return@forEach
-
-                val epText = linkEl.text().trim()
-                val epNum = extractEpisodeNumber(epText)
-
-                episodes.add(newEpisode(epUrl) {
-                    this.name = epText.takeIf { it.isNotEmpty() }
-                    this.episode = epNum
-                })
-            }
+        val recArr = info.optJSONArray("relatedSeries")
+        val recs = ArrayList<SearchResponse>()
+        for (i in 0 until (recArr?.length() ?: 0)) {
+            dwwSeriesCard(recArr?.optJSONObject(i) ?: continue)?.let { recs.add(it) }
         }
 
-        // Method 3: Fallback - cualquier link de episodio o movie, EXCLUYENDO los de .lastend
-        // (que tienen "New Episode"/"First Episode" y rompen la secuencia)
-        if (episodes.isEmpty()) {
-            document.select("a[href*=episode], a[href*=-movie-]").forEach { linkEl ->
-                // Saltar si está dentro de .lastend (botón "New Episode"/"First Episode")
-                if (linkEl.parents().any { it.hasClass("lastend") }) return@forEach
-
-                val epUrl = linkEl.attr("abs:href")
-                if (epUrl.isEmpty()) return@forEach
-                if (!seenUrls.add(epUrl)) return@forEach
-
-                val epText = linkEl.text().trim()
-                // Limpiar prefijos "New Episode"/"First Episode" si aun llegaran
-                val cleanText = epText
-                    .replace(Regex("""^New\s+Episode\s*""", RegexOption.IGNORE_CASE), "")
-                    .replace(Regex("""^First\s+Episode\s*""", RegexOption.IGNORE_CASE), "")
-                    .trim()
-                val epNum = extractEpisodeNumber(cleanText)
-
-                episodes.add(newEpisode(epUrl) {
-                    this.name = cleanText.takeIf { it.isNotEmpty() }
-                    this.episode = epNum
-                })
-            }
-        }
-
-        // ===== v22.2 Recomendaciones: temporadas del mismo nombre + similares =====
-        val recommendations = extractDwwRecommendations(document, seriesUrl, title)
-
-        // Sort episodes by number (ascending)
-        val sortedEpisodes = episodes.sortedBy { it.episode ?: 0 }
-
-        return newAnimeLoadResponse(title, seriesUrl, TvType.Anime) {
-            this.posterUrl = poster
-            this.plot = plotPrefix + description
+        Log.i(TAG, "load $url -> serie '$title' ($realSlug), ${episodes.size} episodios")
+        return newAnimeLoadResponse(title, "https://donghuaworld.com/series/${dwwEnc(realSlug)}", TvType.Anime) {
+            this.posterUrl = dwwAbsUrl(info.optString("poster_url").ifBlank { info.optString("cover_url") })
+            this.plot = plot
             this.tags = genres
             this.showStatus = showStatus
             this.year = year
-            this.score = Score.from10(score)
-            if (durationMinutes != null && durationMinutes > 0) this.duration = durationMinutes
-            this.episodes = mutableMapOf(DubStatus.Subbed to sortedEpisodes)
-            if (recommendations.isNotEmpty()) this.recommendations = recommendations
+            if (rating > 0.0) Score.from10(rating)?.let { this.score = it }
+            if (durationMin != null && durationMin > 0) this.duration = durationMin
+            addEpisodes(DubStatus.Subbed, episodes)
+            if (recs.isNotEmpty()) this.recommendations = recs
         }
     }
 
@@ -1235,69 +1189,76 @@ class DonghuaWorldProvider : MainAPI() {
     ): Boolean {
         var links = 0
         val cb: (ExtractorLink) -> Unit = { links++; callback(it) }
-        // v8: dedupe DM por episodio (el set es de instancia).
         dwEmittedDmVids.clear()
+        dwEmittedDmSubs.clear()
 
-        val document = dwwGet(data)
-        Log.i(TAG, "loadLinks $data html=${document.html().length}")
-        val serverButtons = document.select("a[data-hash], .btn[data-hash], .server-item[data-hash]")
+        val segs = try {
+            java.net.URI(data).path.split("/").filter { it.isNotBlank() }
+        } catch (_: Exception) { emptyList() }
+        val sIdx = segs.indexOf("series")
+        var seriesSlug = ""
+        var epKey = ""
+        if (sIdx >= 0 && segs.size > sIdx + 1) {
+            seriesSlug = dwwDec(segs[sIdx + 1])
+            if (segs.size > sIdx + 2) epKey = dwwDec(segs[sIdx + 2].removePrefix("episode-"))
+        } else {
+            // Respaldo: URL publica tipo /<serie>-episode-<N> o /watch/...
+            val wIdx = segs.indexOf("watch")
+            if (wIdx >= 0 && segs.size > wIdx + 1) {
+                val ws = segs[wIdx + 1]
+                val idx = ws.indexOf("-episode-")
+                if (idx > 0) { seriesSlug = ws.substring(0, idx); epKey = ws.substring(idx + 9) }
+            }
+        }
+        if (seriesSlug.isEmpty() || epKey.isEmpty()) {
+            Log.w(TAG, "loadLinks: URL sin serie/episodio reconocible: $data")
+            return false
+        }
 
-        var darkServerUrl: String? = null
-        var engSubUrl: String? = null
+        var servers = dwwObj(dwwApi("/api/series/${dwwEnc(seriesSlug)}/episode/${dwwEnc(epKey)}"))?.optJSONArray("servers")
+        if (servers == null || servers.length() == 0) {
+            val stripped = epKey.removePrefix("episode-")
+            if (stripped != epKey) {
+                servers = dwwObj(dwwApi("/api/series/${dwwEnc(seriesSlug)}/episode/${dwwEnc(stripped)}"))?.optJSONArray("servers")
+            }
+        }
+        Log.i(TAG, "loadLinks $data -> serie=$seriesSlug ep=$epKey servers=${servers?.length() ?: 0}")
 
-        for (btn in serverButtons) {
-            val hash = btn.attr("data-hash") ?: continue
-            val serverName = btn.text().trim()
+        val seenDark = HashSet<String>()
+        for (i in 0 until (servers?.length() ?: 0)) {
+            val s = servers?.optJSONObject(i) ?: continue
+            val serverName = s.optString("server_name").trim()
+            val embed = s.optString("embed_url").trim()
+            val m = Regex("""src=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(embed)
+            val src = (m?.groupValues?.get(1) ?: embed.takeIf { it.startsWith("http") }).orEmpty().trim()
+            if (src.isEmpty()) continue
+            Log.d(TAG, "loadLinks server '$serverName' -> $src")
 
-            try {
-                val decoded = String(Base64.decode(hash, Base64.DEFAULT), Charsets.UTF_8)
-                val srcMatch = Regex("""src=["']([^"']+)["']""").find(decoded)
-                val iframeSrc = srcMatch?.groupValues?.get(1) ?: continue
-
-                when {
-                    serverName.contains("Dark", ignoreCase = true) -> darkServerUrl = iframeSrc
-                    serverName.contains("Eng-Sub", ignoreCase = true) ||
-                        serverName.contains("Dailymotion", ignoreCase = true) ||
-                        serverName.contains("DM Player", ignoreCase = true) ||
-                        serverName.contains("DM", ignoreCase = true) -> engSubUrl = iframeSrc
-                    // El texto del boton no es fiable (el sitio agreg6 "4K Player");
-                    // si el iframe decodificado es de Dailymotion se pierde el
-                    // mirror solo por no conocer la etiqueta.
-                    iframeSrc.contains("dailymotion", ignoreCase = true) -> engSubUrl = iframeSrc
+            when {
+                src.contains("dailymotion", ignoreCase = true) -> {
+                    extractDailymotion(src, subtitleCallback, cb)
                 }
-            } catch (_: Exception) {
-                // Skip invalid base64
+                src.contains("playi.donghuaworld", ignoreCase = true) ||
+                    src.contains("playing.donghuaworld", ignoreCase = true) ||
+                    src.contains("donghuaplanet.com", ignoreCase = true) ||
+                    serverName.contains("Dark", ignoreCase = true) -> {
+                    if (seenDark.add(src)) extractDarkServer(src, subtitleCallback, cb)
+                }
+                src.contains("donghuaplanet.cloud", ignoreCase = true) ||
+                    src.contains("abyssplayer", ignoreCase = true) -> {
+                    // Light Server es un wrapper de Abyss: su worker de streams
+                    // directos (/api/play/<id>) responde "no_streams_found" en los
+                    // videos probados y el embed Abyss cifra los segmentos con su
+                    // propio player. No se emiten URLs rotas; DM y Dark cubren.
+                    Log.i(TAG, "loadLinks: Light Server (Abyss) omitido sin streams directos: $src")
+                }
+                else -> {
+                    // Servidor desconocido: intentar Dailymotion/Rumble si encaja.
+                    Log.i(TAG, "loadLinks: servidor no soportado '$serverName' ($src)")
+                }
             }
         }
 
-        // v32: sin botones (documento a medias, reto de Cloudflare sin resolver o
-        // markup nuevo) el reproductor renderizado en #pembed sigue teniendo el
-        // iframe real; antes se devolvia false y la app decia "enlaces no
-        // encontrados" aunque el episodio tuviera Dailymotion.
-        if (darkServerUrl == null && engSubUrl == null) {
-            val pembed = document.select("#pembed iframe, .player-embed iframe, div.video-content iframe")
-                .map { listOf("src", "data-src").mapNotNull { a -> it.attr(a).trim().ifBlank { null } }.firstOrNull() }
-                .filterNotNull()
-            Log.w(TAG, "loadLinks: ${serverButtons.size} botones data-hash, respaldo #pembed=${pembed.size}")
-            pembed.forEach { src ->
-                if (src.contains("dailymotion", ignoreCase = true) && engSubUrl == null) engSubUrl = src
-                else if (darkServerUrl == null) darkServerUrl = src
-            }
-        }
-        Log.i(TAG, "loadLinks: dark=$darkServerUrl dm=$engSubUrl")
-
-        // Priority 1: Dark Server (Rumble CDN with multi-language subtitles including Spanish)
-        if (darkServerUrl != null) {
-            extractDarkServer(darkServerUrl, subtitleCallback, cb)
-        }
-
-        // Priority 2: Eng-Sub Player (Dailymotion fallback)
-        if (engSubUrl != null) {
-            extractDailymotion(engSubUrl, cb)
-        }
-
-        // v32: el estado real son los enlaces emitidos. Devolver "encontre una
-        // URL" marcaba el episodio como resuelto sin ningun link reproducible.
         Log.i(TAG, "loadLinks $data -> $links enlaces emitidos")
         return links > 0
     }
@@ -1317,20 +1278,18 @@ class DonghuaWorldProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ) {
         try {
-            Log.d(TAG, "extractDarkServer: fetching $playerUrl")
+            var local = 0
+            val lcb: (ExtractorLink) -> Unit = { local++; callback(it) }
             // v13: el shell del player es pequeno y barato; NUNCA se sirve desde
-            // la cache de disco. Una entrada vieja (shell anterior al relay, o
-            // pagina a medias) no trae RELAY/ID ni sources y dejaba el episodio
-            // solo con DM Player durante todo el TTL de 4h.
+            // la cache de disco (bypassCache=true solo en lectura, y dwwFetch
+            // consulta primero por HTTP directo antes de pensar en WebView).
             val playerHtml = dwwFetch(playerUrl, referer = "$mainUrl/", bypassCache = true).html
-            Log.d(TAG, "extractDarkServer: got ${playerHtml.length} chars")
+            Log.d(TAG, "extractDarkServer: got ${playerHtml.length} chars de $playerUrl")
 
-            // El referer de las fuentes debe ser el origin REAL del player: el
-            // PLAYER_BASE historico (donghuaplanet) ya no sirve el contenido.
             val referer = (Regex("""^https?://[^/]+""").find(playerUrl)?.value ?: PLAYER_BASE) + "/"
 
-            // === Ruta nueva: relay JSON (Auto + 360/480/720/1080 + subs) ===
-            val relayLinks = extractRelaySources(playerUrl, playerHtml, referer, subtitleCallback, callback)
+            // === Ruta principal: relay JSON (Auto + 360/480/720/1080 + subs) ===
+            val relayLinks = extractRelaySources(playerUrl, playerHtml, referer, subtitleCallback, lcb)
             if (relayLinks > 0) {
                 Log.i(TAG, "extractDarkServer: relay JSON -> $relayLinks enlaces")
                 return
@@ -1338,7 +1297,16 @@ class DonghuaWorldProvider : MainAPI() {
 
             // === Ruta legacy: sources/tracks inline en el HTML del player ===
             extractAndParseTracks(playerHtml, subtitleCallback)
-            extractAndParseSources(playerHtml, referer, callback)
+            extractAndParseSources(playerHtml, referer, lcb)
+            if (local > 0) return
+
+            // === Respaldo final: Rumble directo por ID del shell (los shells .in
+            // declaran un relay playin.donghuaworld.in que ya no resuelve DNS) ===
+            val rumbleId = Regex("""\bID\s*=\s*"([^"]+)"""").find(playerHtml)?.groupValues?.get(1)?.trim().orEmpty()
+            if (rumbleId.isNotEmpty()) {
+                val ok = CE.extractRumble("https://rumble.com/embed/$rumbleId/", referer, "Dark Server", null, lcb)
+                Log.i(TAG, "extractDarkServer: fallback Rumble $rumbleId -> ok=$ok, links=$local")
+            }
 
         } catch (e: Exception) {
             Log.w(TAG, "extractDarkServer failed for $playerUrl: ${e.message}")
@@ -1381,35 +1349,37 @@ class DonghuaWorldProvider : MainAPI() {
             return 0
         }
         val origin = Regex("""^https?://[^/]+""").find(playerUrl)?.value ?: return 0
-        val api = relay + (if (relay.contains('?')) "&" else "?") +
-            "json=1&id=" + java.net.URLEncoder.encode(id, "UTF-8")
-
-        val text = try {
-            app.get(
-                api,
-                referer = playerUrl,
-                headers = mapOf(
-                    "User-Agent" to dwwUserAgent(),
-                    "Origin" to origin,
-                    "Accept" to "*/*"
-                ),
-                timeout = 20L
-            ).text
-        } catch (t: Throwable) {
-            Log.w(TAG, "extractRelaySources: fallo $api (${t.message})")
-            return 0
+        // El shell .in apunta a playin.donghuaworld.in (sin DNS); el relay .com
+        // sirve los IDs de ambos dominios (verificado con curl: 200 ok=true).
+        val bases = linkedSetOf(relay, "https://playing.donghuaworld.com/")
+        var root: JSONObject? = null
+        for (base in bases) {
+            val api = base + (if (base.contains('?')) "&" else "?") +
+                "json=1&id=" + java.net.URLEncoder.encode(id, "UTF-8")
+            val text = try {
+                app.get(
+                    api,
+                    referer = playerUrl,
+                    headers = mapOf(
+                        "User-Agent" to dwwUserAgent(),
+                        "Origin" to origin,
+                        "Accept" to "*/*"
+                    ),
+                    timeout = 20L
+                ).text
+            } catch (t: Throwable) {
+                Log.w(TAG, "extractRelaySources: fallo $api (${t.message})")
+                continue
+            }
+            val parsed = try { JSONObject(text) } catch (_: Exception) { null }
+            if (parsed != null && parsed.optBoolean("ok", false) && parsed.optJSONObject("data") != null) {
+                root = parsed
+                break
+            }
+            Log.w(TAG, "extractRelaySources: respuesta no valida de $base (${text.take(80)})")
         }
-        val root = try {
-            JSONObject(text)
-        } catch (_: Exception) {
-            Log.w(TAG, "extractRelaySources: respuesta no JSON (${text.take(80)})")
-            return 0
-        }
-        if (!root.optBoolean("ok", false)) {
-            Log.w(TAG, "extractRelaySources: ok=false para $id")
-            return 0
-        }
-        val data = root.optJSONObject("data") ?: return 0
+        val okRoot = root ?: return 0
+        val data = okRoot.optJSONObject("data") ?: return 0
         val ua = data.optJSONObject("ua") ?: data.optJSONObject("u")
         if (ua == null) {
             Log.w(TAG, "extractRelaySources: data sin ua/u (keys=${data.keys().asSequence().toList()})")
@@ -1858,22 +1828,23 @@ class DonghuaWorldProvider : MainAPI() {
      */
     private suspend fun extractDailymotion(
         embedUrl: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
         try {
-            val videoId = embedUrl.substringAfter("video=", "").substringBefore("&").substringBefore("#")
-            if (videoId.isNotEmpty()) {
-                CE.extractDailymotion(
-                    "https://www.dailymotion.com/embed/video/$videoId",
-                    "$mainUrl/",
-                    "Eng-Sub Player",
-                    null,
-                    dwEmittedDmSubs,
-                    dwEmittedDmVids,
-                    { },
-                    callback
-                )
-            }
+            // CE.dmVideoId soporta tanto geo.dailymotion.com/player/<k>.html?video=
+            // como dailymotion.com/embed/video/<id>. Incluye UA navegador en los
+            // headers (fix TV 2004) y subs via subtitleCallback.
+            CE.extractDailymotion(
+                embedUrl,
+                "$mainUrl/",
+                "DM Player",
+                null,
+                dwEmittedDmSubs,
+                dwEmittedDmVids,
+                subtitleCallback,
+                callback
+            )
         } catch (_: Exception) {
             // Dailymotion extraction failed
         }
